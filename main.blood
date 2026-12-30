@@ -1,0 +1,751 @@
+namespace bloodqr
+
+// bloodqr: QR code generator for the terminal, written in Blood
+// (pre-alpha 0.0.28). Byte mode, error correction level M, versions
+// 1-10 chosen automatically (up to 213 bytes). Reed-Solomon over
+// GF(256), block interleaving, all 8 masks scored with the standard
+// penalty rules, format/version BCH information. Rendered with
+// Unicode half blocks so modules stay roughly square.
+
+pub struct Qr {
+    version: u64,
+    size: u64,
+    mask: u64,
+    modules: Vec<u8>,
+}
+
+pub fn ecc_per_block(version: u64) -> u64 {
+    // Level M, versions 1..10.
+    let table: Vec<u64> = []
+    table.push(10u64); table.push(16u64); table.push(26u64); table.push(18u64)
+    table.push(24u64); table.push(16u64); table.push(18u64); table.push(22u64)
+    table.push(22u64); table.push(26u64)
+    table[version - 1u64]
+}
+
+pub fn num_blocks(version: u64) -> u64 {
+    let table: Vec<u64> = []
+    table.push(1u64); table.push(1u64); table.push(1u64); table.push(2u64)
+    table.push(2u64); table.push(4u64); table.push(4u64); table.push(4u64)
+    table.push(5u64); table.push(5u64)
+    table[version - 1u64]
+}
+
+pub fn raw_codewords(version: u64) -> u64 {
+    let result = (16u64 * version + 128u64) * version + 64u64
+    if version >= 2u64 {
+        let num_align = version / 7u64 + 2u64
+        result -= (25u64 * num_align - 10u64) * num_align - 55u64
+        if version >= 7u64 { result -= 36u64 }
+    }
+    result / 8u64
+}
+
+pub fn data_codewords(version: u64) -> u64 {
+    raw_codewords(version) - ecc_per_block(version) * num_blocks(version)
+}
+
+pub fn capacity(version: u64) -> u64 {
+    let len_bits: u64 = if version <= 9u64 { 8u64 } else { 16u64 }
+    (data_codewords(version) * 8u64 - 4u64 - len_bits) / 8u64
+}
+
+pub fn pick_version(nbytes: u64) -> u64 fails { std.Malformed } {
+    let v: u64 = 1u64
+    while v <= 10u64 {
+        if nbytes <= capacity(v) { return v }
+        v += 1u64
+    }
+    fail std.Malformed { at: nbytes }
+}
+
+// GF(256) with primitive polynomial x^8+x^4+x^3+x^2+1 (0x11D).
+pub fn gf_tables() -> Vec<u8> {
+    // Returns exp[0..255] followed by log[0..255].
+    let exp: Vec<u8> = []
+    let log: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 256u64 { exp.push(0u8); log.push(0u8); i += 1u64 }
+    let x: u64 = 1u64
+    let j: u64 = 0u64
+    while j < 255u64 {
+        exp[j] = x.to_u8()
+        log[x] = j.to_u8()
+        x = x * 2u64
+        if x >= 256u64 { x = x ^ 285u64 }
+        j += 1u64
+    }
+    exp[255] = exp[0]
+    let out: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 256u64 { out.push(exp[k]); k += 1u64 }
+    k = 0u64
+    while k < 256u64 { out.push(log[k]); k += 1u64 }
+    move out
+}
+
+pub fn gf_mul(tables: Vec<u8>, a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 { return 0u8 }
+    let sum = tables[256u64 + a.to_u64()].to_u64() + tables[256u64 + b.to_u64()].to_u64()
+    tables[sum % 255u64]
+}
+
+pub fn rs_divisor(tables: Vec<u8>, degree: u64) -> Vec<u8> {
+    let result: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < degree - 1u64 { result.push(0u8); i += 1u64 }
+    result.push(1u8)
+    let root: u64 = 1u64
+    let j: u64 = 0u64
+    while j < degree {
+        let k: u64 = 0u64
+        while k < result.len() {
+            result[k] = gf_mul(tables, result[k], root.to_u8())
+            if k + 1u64 < result.len() {
+                result[k] = result[k] ^ result[k + 1u64]
+            }
+            k += 1u64
+        }
+        root = gf_mul(tables, root.to_u8(), 2u8).to_u64()
+        j += 1u64
+    }
+    move result
+}
+
+pub fn rs_remainder(tables: Vec<u8>, data: Vec<u8>, divisor: Vec<u8>) -> Vec<u8> {
+    let result: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < divisor.len() { result.push(0u8); i += 1u64 }
+    let j: u64 = 0u64
+    while j < data.len() {
+        let factor = data[j] ^ result[0]
+        let shift: u64 = 0u64
+        while shift + 1u64 < result.len() {
+            result[shift] = result[shift + 1u64]
+            shift += 1u64
+        }
+        result[result.len() - 1u64] = 0u8
+        let k: u64 = 0u64
+        while k < divisor.len() {
+            result[k] = result[k] ^ gf_mul(tables, divisor[k], factor)
+            k += 1u64
+        }
+        j += 1u64
+    }
+    move result
+}
+
+pub fn append_bits(mut bits: Vec<bool>, value: u64, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        let shift = len - 1u64 - i
+        bits.push(((value >> shift) & 1u64) == 1u64)
+        i += 1u64
+    }
+}
+
+pub fn make_data_codewords(data: [u8], version: u64) -> Vec<u8> {
+    let capacity_bits = data_codewords(version) * 8u64
+    let bits: Vec<bool> = []
+    append_bits(mut bits, 4u64, 4u64)
+    append_bits(mut bits, data.len(), if version <= 9u64 { 8u64 } else { 16u64 })
+    let i: u64 = 0u64
+    while i < data.len() {
+        append_bits(mut bits, data[i].to_u64(), 8u64)
+        i += 1u64
+    }
+    let terminator = capacity_bits - bits.len()
+    append_bits(mut bits, 0u64, if terminator < 4u64 { terminator } else { 4u64 })
+    while bits.len() % 8u64 != 0u64 { bits.push(false) }
+    let pad: u64 = 236u64
+    while bits.len() < capacity_bits {
+        append_bits(mut bits, pad, 8u64)
+        pad = pad ^ 253u64
+    }
+    let out: Vec<u8> = []
+    let j: u64 = 0u64
+    while j < bits.len() {
+        let byte: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 8u64 {
+            byte = byte * 2u64 + if bits[j + k] { 1u64 } else { 0u64 }
+            k += 1u64
+        }
+        out.push(byte.to_u8())
+        j += 8u64
+    }
+    move out
+}
+
+// Interleaved data + ECC codewords for the chosen version.
+pub fn make_codewords(data: [u8], version: u64) -> Vec<u8> {
+    let tables = gf_tables()
+    let dat = make_data_codewords(data, version)
+    let blocks = num_blocks(version)
+    let ecc_len = ecc_per_block(version)
+    let raw = raw_codewords(version)
+    let num_short = blocks - raw % blocks
+    let short_len = raw / blocks
+    let divisor = rs_divisor(tables, ecc_len)
+    let block_data: Vec<Vec<u8>> = []
+    let block_ecc: Vec<Vec<u8>> = []
+    let at: u64 = 0u64
+    let b: u64 = 0u64
+    while b < blocks {
+        let dat_len = short_len - ecc_len + if b >= num_short { 1u64 } else { 0u64 }
+        let chunk: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < dat_len {
+            chunk.push(dat[at + i])
+            i += 1u64
+        }
+        at += dat_len
+        block_ecc.push(rs_remainder(tables, chunk, divisor))
+        block_data.push(move chunk)
+        b += 1u64
+    }
+    let out: Vec<u8> = []
+    let max_len = short_len - ecc_len + 1u64
+    let i: u64 = 0u64
+    while i < max_len {
+        let j: u64 = 0u64
+        while j < blocks {
+            if i < block_data[j].len() { out.push(block_data[j][i]) }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let e: u64 = 0u64
+    while e < ecc_len {
+        let j: u64 = 0u64
+        while j < blocks {
+            out.push(block_ecc[j][e])
+            j += 1u64
+        }
+        e += 1u64
+    }
+    move out
+}
+
+pub struct Canvas {
+    size: u64,
+    modules: Vec<u8>,
+    is_func: Vec<bool>,
+}
+
+pub fn set_func(mut c: Canvas, x: i64, y: i64, dark: bool) {
+    if x < 0i64 || y < 0i64 || x >= c.size.to_i64() || y >= c.size.to_i64() { return }
+    let at = y.to_u64() * c.size + x.to_u64()
+    c.modules[at] = if dark { 1u8 } else { 0u8 }
+    c.is_func[at] = true
+}
+
+pub fn get_bit(value: u64, i: u64) -> bool {
+    ((value >> i) & 1u64) == 1u64
+}
+
+pub fn format_bits(mask: u64) -> u64 {
+    // Level M format indicator is 0b00.
+    let data = mask
+    let rem = data
+    let i: u64 = 0u64
+    while i < 10u64 {
+        rem = (rem << 1u64) ^ (if (rem >> 9u64) != 0u64 { 1335u64 } else { 0u64 })
+        i += 1u64
+    }
+    ((data << 10u64) | rem) ^ 21522u64
+}
+
+pub fn draw_format(mut c: Canvas, mask: u64) {
+    let bits = format_bits(mask)
+    let size = c.size.to_i64()
+    let i: u64 = 0u64
+    while i < 6u64 { set_func(mut c, 8i64, i.to_i64(), get_bit(bits, i)); i += 1u64 }
+    set_func(mut c, 8i64, 7i64, get_bit(bits, 6u64))
+    set_func(mut c, 8i64, 8i64, get_bit(bits, 7u64))
+    set_func(mut c, 7i64, 8i64, get_bit(bits, 8u64))
+    i = 9u64
+    while i < 15u64 { set_func(mut c, 14i64 - i.to_i64(), 8i64, get_bit(bits, i)); i += 1u64 }
+    i = 0u64
+    while i < 8u64 { set_func(mut c, size - 1i64 - i.to_i64(), 8i64, get_bit(bits, i)); i += 1u64 }
+    i = 8u64
+    while i < 15u64 { set_func(mut c, 8i64, size - 15i64 + i.to_i64(), get_bit(bits, i)); i += 1u64 }
+    set_func(mut c, 8i64, size - 8i64, true)
+}
+
+pub fn alignment_positions(version: u64, size: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if version == 1u64 { return move out }
+    let num = version / 7u64 + 2u64
+    let step = ((version * 4u64 + 4u64 + (num * 2u64 - 3u64)) / (num * 2u64 - 2u64)) * 2u64
+    let positions: Vec<u64> = []
+    positions.push(6u64)
+    let pos = size - 7u64
+    let tail: Vec<u64> = []
+    while tail.len() + 1u64 < num {
+        tail.push(pos)
+        pos -= step
+    }
+    let i = tail.len()
+    while i > 0u64 {
+        i -= 1u64
+        positions.push(tail[i])
+    }
+    move positions
+}
+
+pub fn draw_function_patterns(mut c: Canvas, version: u64) {
+    let size = c.size
+    let i: u64 = 0u64
+    while i < size {
+        set_func(mut c, 6i64, i.to_i64(), i % 2u64 == 0u64)
+        set_func(mut c, i.to_i64(), 6i64, i % 2u64 == 0u64)
+        i += 1u64
+    }
+    draw_finder(mut c, 3i64, 3i64)
+    draw_finder(mut c, size.to_i64() - 4i64, 3i64)
+    draw_finder(mut c, 3i64, size.to_i64() - 4i64)
+    let align = alignment_positions(version, size)
+    let a: u64 = 0u64
+    while a < align.len() {
+        let b: u64 = 0u64
+        while b < align.len() {
+            let skip = (a == 0u64 && b == 0u64) ||
+                (a == 0u64 && b == align.len() - 1u64) ||
+                (a == align.len() - 1u64 && b == 0u64)
+            if !skip {
+                draw_alignment(mut c, align[a].to_i64(), align[b].to_i64())
+            }
+            b += 1u64
+        }
+        a += 1u64
+    }
+    draw_format(mut c, 0u64)
+    if version >= 7u64 {
+        let rem = version
+        let j: u64 = 0u64
+        while j < 12u64 {
+            rem = (rem << 1u64) ^ (if (rem >> 11u64) != 0u64 { 7973u64 } else { 0u64 })
+            j += 1u64
+        }
+        let bits = (version << 12u64) | rem
+        let k: u64 = 0u64
+        while k < 18u64 {
+            let dark = get_bit(bits, k)
+            set_func(mut c, size.to_i64() - 11i64 + (k % 3u64).to_i64(), (k / 3u64).to_i64(), dark)
+            set_func(mut c, (k / 3u64).to_i64(), size.to_i64() - 11i64 + (k % 3u64).to_i64(), dark)
+            k += 1u64
+        }
+    }
+}
+
+pub fn draw_finder(mut c: Canvas, cx: i64, cy: i64) {
+    let dy: i64 = -4i64
+    while dy <= 4i64 {
+        let dx: i64 = -4i64
+        while dx <= 4i64 {
+            let dist = max_i64(abs_i64(dx), abs_i64(dy))
+            set_func(mut c, cx + dx, cy + dy, dist != 2i64 && dist != 4i64)
+            dx += 1i64
+        }
+        dy += 1i64
+    }
+}
+
+pub fn draw_alignment(mut c: Canvas, cx: i64, cy: i64) {
+    let dy: i64 = -2i64
+    while dy <= 2i64 {
+        let dx: i64 = -2i64
+        while dx <= 2i64 {
+            let dist = max_i64(abs_i64(dx), abs_i64(dy))
+            set_func(mut c, cx + dx, cy + dy, dist != 1i64)
+            dx += 1i64
+        }
+        dy += 1i64
+    }
+}
+
+pub fn abs_i64(v: i64) -> i64 { if v < 0i64 { -v } else { v } }
+pub fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+pub fn place_data(mut c: Canvas, codewords: Vec<u8>) {
+    let size = c.size.to_i64()
+    let total_bits = codewords.len() * 8u64
+    let bit_at: u64 = 0u64
+    let right = size - 1i64
+    while right >= 1i64 {
+        if right == 6i64 { right = 5i64 }
+        let upward = ((right + 1i64) & 2i64) == 0i64
+        let vert: i64 = 0i64
+        while vert < size {
+            let j: i64 = 0i64
+            while j < 2i64 {
+                let x = right - j
+                let y = if upward { size - 1i64 - vert } else { vert }
+                let at = y.to_u64() * c.size + x.to_u64()
+                if !c.is_func[at] {
+                    let dark = if bit_at < total_bits {
+                        get_bit(codewords[bit_at / 8u64].to_u64(), 7u64 - bit_at % 8u64)
+                    } else { false }
+                    c.modules[at] = if dark { 1u8 } else { 0u8 }
+                    bit_at += 1u64
+                }
+                j += 1i64
+            }
+            vert += 1i64
+        }
+        right -= 2i64
+    }
+}
+
+pub fn mask_bit(mask: u64, x: u64, y: u64) -> bool {
+    if mask == 0u64 { return (x + y) % 2u64 == 0u64 }
+    if mask == 1u64 { return y % 2u64 == 0u64 }
+    if mask == 2u64 { return x % 3u64 == 0u64 }
+    if mask == 3u64 { return (x + y) % 3u64 == 0u64 }
+    if mask == 4u64 { return (x / 3u64 + y / 2u64) % 2u64 == 0u64 }
+    if mask == 5u64 {
+        let p = x * y
+        return p % 2u64 + p % 3u64 == 0u64
+    }
+    if mask == 6u64 {
+        let p = x * y
+        return (p % 2u64 + p % 3u64) % 2u64 == 0u64
+    }
+    ((x + y) % 2u64 + (x * y) % 3u64) % 2u64 == 0u64
+}
+
+pub fn apply_mask(mut c: Canvas, mask: u64) {
+    let y: u64 = 0u64
+    while y < c.size {
+        let x: u64 = 0u64
+        while x < c.size {
+            let at = y * c.size + x
+            if !c.is_func[at] && mask_bit(mask, x, y) {
+                c.modules[at] = c.modules[at] ^ 1u8
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+pub fn penalty(c: Canvas) -> u64 {
+    let size = c.size
+    let score: u64 = 0u64
+    // Rule 1: runs of >= 5 same-color modules in rows and columns.
+    let y: u64 = 0u64
+    while y < size {
+        score += run_penalty(c, y, true)
+        score += run_penalty(c, y, false)
+        y += 1u64
+    }
+    // Rule 2: 2x2 blocks of one color.
+    y = 0u64
+    while y + 1u64 < size {
+        let x: u64 = 0u64
+        while x + 1u64 < size {
+            let v = c.modules[y * size + x]
+            if v == c.modules[y * size + x + 1u64] &&
+                v == c.modules[(y + 1u64) * size + x] &&
+                v == c.modules[(y + 1u64) * size + x + 1u64] {
+                score += 3u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    // Rule 3: finder-like 1011101 with four light modules on a side.
+    y = 0u64
+    while y < size {
+        let x: u64 = 0u64
+        while x < size {
+            if finder_like_at(c, x, y, true) { score += 40u64 }
+            if finder_like_at(c, y, x, false) { score += 40u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    // Rule 4: dark-module proportion.
+    let dark: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.modules.len() {
+        if c.modules[i] == 1u8 { dark += 1u64 }
+        i += 1u64
+    }
+    let total = size * size
+    let diff = if dark * 20u64 > total * 10u64 { dark * 20u64 - total * 10u64 } else { total * 10u64 - dark * 20u64 }
+    let k = (diff + total - 1u64) / total
+    if k > 0u64 { score += (k - 1u64) * 10u64 }
+    score
+}
+
+pub fn run_penalty(c: Canvas, line: u64, is_row: bool) -> u64 {
+    let score: u64 = 0u64
+    let run_color: u8 = 2u8
+    let run_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.size {
+        let v = if is_row { c.modules[line * c.size + i] } else { c.modules[i * c.size + line] }
+        if v == run_color {
+            run_len += 1u64
+            if run_len == 5u64 { score += 3u64 }
+            else if run_len > 5u64 { score += 1u64 }
+        } else {
+            run_color = v
+            run_len = 1u64
+        }
+        i += 1u64
+    }
+    score
+}
+
+// At (x, y) along a row (is_row) or column, does an 11-module window
+// match 00001011101 or 10111010000?
+pub fn finder_like_at(c: Canvas, x: u64, y: u64, is_row: bool) -> bool {
+    let start = if is_row { x } else { y }
+    if start + 11u64 > c.size { return false }
+    let bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 11u64 {
+        let v = if is_row {
+            c.modules[y * c.size + x + i]
+        } else {
+            c.modules[(y + i) * c.size + x]
+        }
+        bits = bits * 2u64 + v.to_u64()
+        i += 1u64
+    }
+    bits == 93u64 || bits == 1488u64
+}
+
+pub fn encode_masked(data: [u8], forced_mask: i64) -> Qr fails { std.Malformed } {
+    if data.len() == 0u64 { fail std.Malformed { at: 0u64 } }
+    let version = pick_version(data.len())?
+    let size = version * 4u64 + 17u64
+    let codewords = make_codewords(data, version)
+    let best_mask: u64 = 0u64
+    let best_score: u64 = 0u64
+    let best_modules: Vec<u8> = []
+    let mask: u64 = 0u64
+    while mask < 8u64 {
+        if forced_mask >= 0i64 && mask != forced_mask.to_u64() {
+            mask += 1u64
+            continue
+        }
+        let modules: Vec<u8> = []
+        let is_func: Vec<bool> = []
+        let i: u64 = 0u64
+        while i < size * size {
+            modules.push(0u8)
+            is_func.push(false)
+            i += 1u64
+        }
+        let canvas = Canvas { size: size, modules: move modules, is_func: move is_func }
+        draw_function_patterns(mut canvas, version)
+        place_data(mut canvas, codewords)
+        apply_mask(mut canvas, mask)
+        draw_format(mut canvas, mask)
+        let score = penalty(canvas)
+        if best_modules.len() == 0u64 || score < best_score {
+            best_score = score
+            best_mask = mask
+            best_modules = canvas.modules
+        }
+        mask += 1u64
+    }
+    Qr { version: version, size: size, mask: best_mask, modules: move best_modules }
+}
+
+pub fn encode(data: [u8]) -> Qr fails { std.Malformed } {
+    encode_masked(data, -1i64)?
+}
+
+pub fn render(qr: Qr, border: u64, invert: bool) -> str {
+    let total = qr.size + border * 2u64
+    let out = std.bytes.Bytes.new()
+    let row: u64 = 0u64
+    while row < total {
+        let x: u64 = 0u64
+        while x < total {
+            let top = module_at(qr, x, row, border, invert)
+            let bottom = if row + 1u64 < total {
+                module_at(qr, x, row + 1u64, border, invert)
+            } else { false }
+            if top && bottom { out.push_str("█") }
+            else if top { out.push_str("▀") }
+            else if bottom { out.push_str("▄") }
+            else { out.push_str(" ") }
+            x += 1u64
+        }
+        out.push_str("\n")
+        row += 2u64
+    }
+    let r = try out.to_str()
+    r.ok() ?? ""
+}
+
+pub fn module_at(qr: Qr, x: u64, y: u64, border: u64, invert: bool) -> bool {
+    if x < border || y < border || x >= border + qr.size || y >= border + qr.size {
+        return invert
+    }
+    let dark = qr.modules[(y - border) * qr.size + (x - border)] == 1u8
+    if invert { !dark } else { dark }
+}
+
+pub fn render_raw(qr: Qr) -> str {
+    let out = std.bytes.Bytes.new()
+    let y: u64 = 0u64
+    while y < qr.size {
+        let x: u64 = 0u64
+        while x < qr.size {
+            out.push_byte(if qr.modules[y * qr.size + x] == 1u8 { 49u8 } else { 48u8 })
+            x += 1u64
+        }
+        out.push_str("\n")
+        y += 1u64
+    }
+    let r = try out.to_str()
+    r.ok() ?? ""
+}
+
+pub fn usage() -> str {
+    "bloodqr 0.1.0 -- QR code generator written in Blood\nusage: bloodqr [OPTIONS] [TEXT...]\n  --border N    quiet-zone width in modules (default 2)\n  --invert      swap dark and light (for dark terminals)\n  --mask N      force mask pattern 0..7 (default: lowest penalty)\n  --raw         print the module matrix as 0/1 rows (debug)\n  --help / --version\nByte mode, error correction level M, versions 1-10 (max 213 bytes).\nText comes from arguments, or stdin when omitted or -.\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let border: u64 = 2u64
+        let invert = false
+        let raw = false
+        let forced_mask: i64 = -1i64
+        let parts: Vec<str> = []
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai].clone()
+            ai += 1u64
+            if parts.len() > 0u64 {
+                parts.push(a)
+            } else if a == "--help" || a == "-h" {
+                std.sys.Stdio.write_out(usage())?
+                return
+            } else if a == "--version" {
+                std.sys.Stdio.write_out("bloodqr 0.1.0 (Blood 0.0.28)\n")?
+                return
+            } else if a == "--invert" {
+                invert = true
+            } else if a == "--raw" {
+                raw = true
+            } else if a == "--border" || a == "--mask" {
+                if ai >= args.len() {
+                    std.sys.Stdio.eprintln("bloodqr: ${a} needs a value")
+                    std.os.exit(2u8)
+                }
+                let r: Option<u64> = try std.num.parse_u64(args[ai])
+                let v = r ?? 999u64
+                if a == "--border" {
+                    if v > 16u64 {
+                        std.sys.Stdio.eprintln("bloodqr: --border must be 0..16")
+                        std.os.exit(2u8)
+                    }
+                    border = v
+                } else {
+                    if v > 7u64 {
+                        std.sys.Stdio.eprintln("bloodqr: --mask must be 0..7")
+                        std.os.exit(2u8)
+                    }
+                    forced_mask = v.to_i64()
+                }
+                ai += 1u64
+            } else if a.starts_with("-") && a.len() > 1u64 && a != "-" {
+                std.sys.Stdio.eprintln("bloodqr: unknown flag ${a}")
+                std.os.exit(2u8)
+            } else {
+                parts.push(a)
+            }
+        }
+        let text = ""
+        if parts.len() == 0u64 || (parts.len() == 1u64 && parts[0] == "-") {
+            let buf = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            let r = try buf.to_str()
+            text = r.ok() ?? ""
+            // Drop one trailing newline from piped input.
+            if text.ends_with("\n") {
+                text = text[0..text.len() - 1u64].clone()
+                if text.ends_with("\r") {
+                    text = text[0..text.len() - 1u64].clone()
+                }
+            }
+        } else {
+            text = std.text.join(parts, " ")
+        }
+        if text.len() == 0u64 {
+            std.sys.Stdio.eprintln(usage())
+            std.os.exit(2u8)
+        }
+        let bytes: [u8] = text
+        let encoded = try encode_masked(bytes, forced_mask)
+        if encoded is .Err(_) {
+            std.sys.Stdio.eprintln("bloodqr: text too long (${text.len()} bytes, max 213 at level M version 10)")
+            std.os.exit(1u8)
+        }
+        let qr = encoded.ok() ?? Qr { version: 0u64, size: 0u64, mask: 0u64, modules: [] }
+        if raw {
+            std.sys.Stdio.write_out(render_raw(qr))?
+        } else {
+            std.sys.Stdio.write_out(render(qr, border, invert))?
+        }
+    }
+}
+
+test "version selection and capacity" {
+    assert capacity(1u64) == 14u64
+    assert capacity(10u64) == 213u64
+    let v1 = try pick_version(14u64)
+    assert (v1.ok() ?? 0u64) == 1u64
+    let v2 = try pick_version(15u64)
+    assert (v2.ok() ?? 0u64) == 2u64
+    let too_big = try pick_version(214u64)
+    assert too_big.is_err()
+}
+
+test "reed-solomon remainder vanishes on codeword" {
+    let tables = gf_tables()
+    let divisor = rs_divisor(tables, 10u64)
+    let data: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 16u64 { data.push((i * 37u64 + 11u64).to_u8()); i += 1u64 }
+    let ecc = rs_remainder(tables, data, divisor)
+    let full: Vec<u8> = []
+    i = 0u64
+    while i < data.len() { full.push(data[i]); i += 1u64 }
+    i = 0u64
+    while i < ecc.len() { full.push(ecc[i]); i += 1u64 }
+    let check = rs_remainder(tables, full, divisor)
+    i = 0u64
+    while i < check.len() {
+        assert check[i] == 0u8
+        i += 1u64
+    }
+}
+
+test "encoded matrix has finder patterns and format bits" {
+    let data: [u8] = "HELLO WORLD"
+    let r = try encode(data)
+    assert r.is_ok()
+    let qr = r.ok() ?? Qr { version: 0u64, size: 0u64, mask: 0u64, modules: [] }
+    assert qr.version == 1u64
+    assert qr.size == 21u64
+    // Finder centers and corners are dark; separators are light.
+    assert qr.modules[3u64 * 21u64 + 3u64] == 1u8
+    assert qr.modules[0] == 1u8
+    assert qr.modules[7u64 * 21u64 + 0u64] == 0u8
+    assert qr.modules[3u64 * 21u64 + 17u64] == 1u8
+    assert format_bits(0u64) == 21522u64
+    // Deterministic.
+    let r2 = try encode(data)
+    let qr2 = r2.ok() ?? Qr { version: 0u64, size: 0u64, mask: 0u64, modules: [] }
+    assert qr2.mask == qr.mask
+    assert qr2.modules[100] == qr.modules[100]
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "bloodqr"
+    version: "0.1.0"
+    entry: "bloodqr.main"
+    ffi: Ffi {}
+}
