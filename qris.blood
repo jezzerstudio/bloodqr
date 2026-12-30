@@ -94,11 +94,16 @@ pub fn tlv_has(fields: Vec<Tlv>, tag: str) -> bool {
 
 // Rebuild a payload from fields, dropping any tag 63 and appending a
 // fresh CRC. Field order is preserved as given.
-pub fn qris_rebuild(fields: Vec<Tlv>) -> str {
+pub fn qris_rebuild(fields: Vec<Tlv>) -> str fails { std.Malformed } {
     let out = ""
     let i: u64 = 0u64
     while i < fields.len() {
         if fields[i].tag != "63" {
+            // EMVCo length is exactly 2 digits: values over 99 bytes
+            // cannot be framed and must be rejected, not truncated.
+            if fields[i].value.len() > 99u64 {
+                fail std.Malformed { at: i }
+            }
             out.push(fields[i].tag.clone())
             out.push(two_digits(fields[i].value.len()))
             out.push(fields[i].value.clone())
@@ -117,7 +122,18 @@ pub fn qris_crc_ok(payload: str) -> bool {
     if !tail.starts_with("6304") { return false }
     let body = payload[0..payload.len() - 4u64].clone()
     let bytes: [u8] = body
-    hex4(crc16_ccitt(bytes)) == payload[payload.len() - 4u64..payload.len()].clone()
+    // Some generators emit a lowercase CRC; compare case-insensitively.
+    // Rebuilt payloads always carry the canonical uppercase form.
+    let given: [u8] = payload[payload.len() - 4u64..payload.len()].clone()
+    let upper: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < given.len() {
+        let c = given[i]
+        upper.push(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+        i += 1u64
+    }
+    let r = try upper.to_str()
+    hex4(crc16_ccitt(bytes)) == (r.ok() ?? "")
 }
 
 // Returns "" when the payload is a structurally valid QRIS payload,
@@ -251,6 +267,15 @@ pub fn qris_report(payload: str) -> str fails { std.Malformed } {
 // tag order, and the CRC is recomputed. Nominal must be a positive
 // whole number of rupiah (digits only, no separators).
 pub fn qris_dynamic(payload: str, nominal: str) -> str fails { std.Malformed } {
+    qris_dynamic_tip(payload, nominal, "", "")?
+}
+
+// tip_kind: "" (none), "fixed" (tag 55=02 + tag 56 amount), or
+// "percent" (tag 55=03 + tag 57 percentage), per EMVCo merchant-
+// presented mode. tip_value is digits, optionally one decimal point
+// for percent. Existing 55/56/57 tags are replaced.
+pub fn qris_dynamic_tip(payload: str, nominal: str, tip_kind: str, tip_value: str)
+    -> str fails { std.Malformed } {
     let amount = nominal.trim()
     let data: [u8] = amount
     if data.len() == 0u64 || data.len() > 13u64 {
@@ -269,6 +294,30 @@ pub fn qris_dynamic(payload: str, nominal: str) -> str fails { std.Malformed } {
     while start + 1u64 < data.len() && data[start] == 48u8 { start += 1u64 }
     let clean = amount[start..amount.len()].clone()
 
+    if tip_kind != "" {
+        if tip_kind != "fixed" && tip_kind != "percent" {
+            fail std.Malformed { at: 0u64 }
+        }
+        let td: [u8] = tip_value
+        if td.len() == 0u64 || td.len() > 13u64 {
+            fail std.Malformed { at: td.len() }
+        }
+        let ti: u64 = 0u64
+        let dots: u64 = 0u64
+        let digits: u64 = 0u64
+        while ti < td.len() {
+            if td[ti] == 46u8 {
+                dots += 1u64
+                if tip_kind == "fixed" { fail std.Malformed { at: ti } }
+            } else if is_digit_byte(td[ti]) {
+                digits += 1u64
+            } else {
+                fail std.Malformed { at: ti }
+            }
+            ti += 1u64
+        }
+        if dots > 1u64 || digits == 0u64 { fail std.Malformed { at: 0u64 } }
+    }
     let reason = qris_validate(payload)
     if reason != "" { fail std.Malformed { at: 0u64 } }
     let fields = tlv_parse(payload)?
@@ -281,10 +330,21 @@ pub fn qris_dynamic(payload: str, nominal: str) -> str fails { std.Malformed } {
             i += 1u64
             continue
         }
+        if tag == "55" || tag == "56" || tag == "57" {
+            i += 1u64
+            continue
+        }
         if tag == "54" {
             if !inserted {
                 out.push(Tlv { tag: "54", value: clean.clone() })
                 inserted = true
+                if tip_kind == "fixed" {
+                    out.push(Tlv { tag: "55", value: "02" })
+                    out.push(Tlv { tag: "56", value: tip_value.clone() })
+                } else if tip_kind == "percent" {
+                    out.push(Tlv { tag: "55", value: "03" })
+                    out.push(Tlv { tag: "57", value: tip_value.clone() })
+                }
             }
             i += 1u64
             continue
@@ -294,6 +354,13 @@ pub fn qris_dynamic(payload: str, nominal: str) -> str fails { std.Malformed } {
         if !inserted && n > 54u64 {
             out.push(Tlv { tag: "54", value: clean.clone() })
             inserted = true
+            if tip_kind == "fixed" {
+                out.push(Tlv { tag: "55", value: "02" })
+                out.push(Tlv { tag: "56", value: tip_value.clone() })
+            } else if tip_kind == "percent" {
+                out.push(Tlv { tag: "55", value: "03" })
+                out.push(Tlv { tag: "57", value: tip_value.clone() })
+            }
         }
         if tag == "01" {
             out.push(Tlv { tag: "01", value: "12" })
@@ -304,8 +371,15 @@ pub fn qris_dynamic(payload: str, nominal: str) -> str fails { std.Malformed } {
     }
     if !inserted {
         out.push(Tlv { tag: "54", value: clean.clone() })
+        if tip_kind == "fixed" {
+            out.push(Tlv { tag: "55", value: "02" })
+            out.push(Tlv { tag: "56", value: tip_value.clone() })
+        } else if tip_kind == "percent" {
+            out.push(Tlv { tag: "55", value: "03" })
+            out.push(Tlv { tag: "57", value: tip_value.clone() })
+        }
     }
-    qris_rebuild(out)
+    qris_rebuild(out)?
 }
 
 // Synthetic static QRIS payload for tests and demos. The merchant is
@@ -336,7 +410,7 @@ pub fn qris_sample_static() -> str {
     fields.push(Tlv { tag: "60", value: "JAKARTA" })
     fields.push(Tlv { tag: "61", value: "10110" })
     fields.push(Tlv { tag: "62", value: "0703A01" })
-    qris_rebuild(fields)
+    (try qris_rebuild(fields)).ok() ?? ""
 }
 
 test "crc16-ccitt check value" {
@@ -358,7 +432,7 @@ test "qris sample parses, validates, round-trips" {
     assert tlv_get(fields, "53") == "360"
     assert tlv_get(fields, "59") == "WARUNG CONTOH"
     // parse -> rebuild is the identity on a canonical payload.
-    assert qris_rebuild(fields) == sample
+    assert ((try qris_rebuild(fields)).ok() ?? "") == sample
     // Tampering with the amount-bearing area breaks the CRC.
     let tampered = sample.replace("WARUNG", "WARUNH")
     assert !qris_crc_ok(tampered)
@@ -377,7 +451,7 @@ test "qris static to dynamic inserts amount and fixes crc" {
     assert tlv_get(fields, "01") == "12"
     assert tlv_get(fields, "54") == "50000"
     assert tlv_get(fields, "59") == "WARUNG CONTOH"
-    assert qris_rebuild(fields) == dynamic
+    assert ((try qris_rebuild(fields)).ok() ?? "") == dynamic
     // Tag 54 sits in tag order: after 53, before 58.
     let at53 = (try dynamic.find("5303360")).ok() ?? 9999u64
     let at54 = (try dynamic.find("540550000")).ok() ?? 9999u64
@@ -412,7 +486,76 @@ test "qris dynamic property over seeds" (seed: u64) {
         let parsed = try tlv_parse(dynamic)
         let fields = parsed.ok() ?? []
         assert tlv_get(fields, "54") == "${nominal}"
-        assert qris_rebuild(fields) == dynamic
+        assert ((try qris_rebuild(fields)).ok() ?? "") == dynamic
         round += 1u64
     }
+}
+
+test "qris lowercase crc accepted, rebuild uppercase" {
+    // Find a dynamic payload whose CRC contains a hex letter, then
+    // lowercase it: validation must still pass (some generators emit
+    // lowercase CRCs), and rebuild restores uppercase.
+    let nominal: u64 = 1u64
+    let found = ""
+    while nominal < 100000u64 && found.len() == 0u64 {
+        let r = try qris_dynamic(qris_sample_static(), "${nominal}")
+        let d = r.ok() ?? ""
+        let crc = d[d.len() - 4u64..d.len()].clone()
+        let cd: [u8] = crc
+        let k: u64 = 0u64
+        while k < cd.len() {
+            if cd[k] >= 65u8 && cd[k] <= 70u8 { found = d.clone() }
+            k += 1u64
+        }
+        nominal += 1u64
+    }
+    assert found.len() > 0u64
+    let lower = found[0..found.len() - 4u64].clone()
+    let cd: [u8] = found[found.len() - 4u64..found.len()].clone()
+    let lb: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < cd.len() {
+        let c = cd[k]
+        lb.push(if c >= 65u8 && c <= 70u8 { c + 32u8 } else { c })
+        k += 1u64
+    }
+    lower.push((try lb.to_str()).ok() ?? "")
+    assert qris_crc_ok(lower)
+    assert qris_validate(lower) == ""
+    let parsed = try tlv_parse(lower)
+    assert ((try qris_rebuild(parsed.ok() ?? [])).ok() ?? "") == found
+}
+
+test "qris rebuild rejects value over 99 bytes" {
+    let big = ""
+    let i: u64 = 0u64
+    while i < 100u64 { big.push("X"); i += 1u64 }
+    let fields: Vec<Tlv> = []
+    fields.push(Tlv { tag: "59", value: big })
+    assert (try qris_rebuild(fields)).is_err()
+    let ok99 = ""
+    i = 0u64
+    while i < 99u64 { ok99.push("X"); i += 1u64 }
+    let fields2: Vec<Tlv> = []
+    fields2.push(Tlv { tag: "59", value: ok99 })
+    assert (try qris_rebuild(fields2)).is_ok()
+}
+
+test "qris dynamic tip fixed and percent" {
+    let sample = qris_sample_static()
+    let r = try qris_dynamic_tip(sample, "50000", "fixed", "2500")
+    assert r.is_ok()
+    let d = r.ok() ?? ""
+    assert qris_validate(d) == ""
+    let fields = (try tlv_parse(d)).ok() ?? []
+    assert tlv_get(fields, "55") == "02"
+    assert tlv_get(fields, "56") == "2500"
+    let r2 = try qris_dynamic_tip(sample, "50000", "percent", "2.5")
+    let d2 = r2.ok() ?? ""
+    assert qris_validate(d2) == ""
+    let fields2 = (try tlv_parse(d2)).ok() ?? []
+    assert tlv_get(fields2, "55") == "03"
+    assert tlv_get(fields2, "57") == "2.5"
+    assert (try qris_dynamic_tip(sample, "50000", "fixed", "2.5")).is_err()
+    assert (try qris_dynamic_tip(sample, "50000", "bogus", "1")).is_err()
 }

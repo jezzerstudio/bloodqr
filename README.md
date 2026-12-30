@@ -15,7 +15,8 @@ bloodqr ean13 [--svg|--raw] DIGITS   12 digits: check digit added
                                      13 digits: check digit validated
 bloodqr decode                       decode a 0/1 QR matrix from stdin
 bloodqr qris parse PAYLOAD           EMVCo/QRIS TLV breakdown
-bloodqr qris dinamis PAYLOAD --nominal 50000 [--qr|--svg]
+bloodqr qris dinamis PAYLOAD --nominal 50000 [--tip-fixed N|--tip-persen N]
+                                     [--qr|--svg|--only-svg] [--out FILE]
 bloodqr qris validasi PAYLOAD        check structure + CRC16
 bloodqr qris contoh                  print a synthetic static payload
 
@@ -51,6 +52,14 @@ prints `valid` or `invalid: <reason>` and sets the exit code.
 nominal amount: tag 01 becomes 12, tag 54 is inserted/replaced in tag
 order, and the CRC16-CCITT (poly 0x1021, init 0xFFFF) is recomputed;
 add `--qr` to also render the QR code, or `--svg` for an SVG.
+`--only-svg` prints only the SVG (clean to pipe into a file), and
+`--out FILE` writes the rendering (or the payload, without
+`--qr`/`--svg`) to a file instead of stdout. A convenience fee can be
+set with `--tip-fixed N` (tag 55=02 + tag 56) or `--tip-persen N`
+(tag 55=03 + tag 57, percentage, decimals allowed). CRC validation
+accepts a lowercase CRC; rebuilt payloads always carry uppercase.
+Field values over 99 bytes are rejected instead of corrupting the
+2-digit EMVCo length framing.
 
 ```sh
 SAMPLE=$(bloodqr qris contoh)        # synthetic, fictional merchant
@@ -111,17 +120,23 @@ QRIS round-trip, and QR encode/decode round-trips.
 - Code 128 covers printable ASCII (subsets B and C); no subset A
   control characters, FNC1/GS1-128, or shift codes.
 - No PNG output; renderings are terminal blocks, raw modules, and SVG.
-- QRIS nominal is a positive whole number of rupiah (digits only);
-  tip/convenience tags (55-57) are parsed and preserved but not set
-  by the CLI.
+- QRIS nominal is a positive whole number of rupiah (digits only).
+  Tip/convenience fee: fixed amount or percentage only; the
+  consumer-prompted form (tag 55=01) is parsed/preserved, not set.
 
 ## Build
 
 ```sh
 blood check
 blood test
-blood build -o ./bloodqr   # ~259 KB on Linux x86-64
+blood build -o ./bloodqr
 ```
+
+CI: `.github/workflows/ci.yml` installs the latest Blood and runs
+check/test/build on push and pull requests. It was added in v0.2.1
+and had not yet been observed green on GitHub when this README was
+written; local `blood check` / `blood test` (14 tests) pass on
+Blood 0.0.28.
 
 ## License
 

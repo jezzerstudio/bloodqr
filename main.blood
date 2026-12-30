@@ -610,10 +610,10 @@ pub fn render_raw(qr: Qr) -> str {
 }
 
 pub fn usage() -> str {
-    "bloodqr 0.2.0 -- QR and barcode toolkit written in Blood\nusage: bloodqr [OPTIONS] [TEXT...]        QR encode (default)\n       bloodqr code128 [--svg|--raw] TEXT\n       bloodqr ean13 [--svg|--raw] DIGITS  (12 digits: check digit added;\n                                            13 digits: check digit validated)\n       bloodqr decode                      decode a 0/1 QR matrix from stdin\n       bloodqr qris parse PAYLOAD          EMVCo/QRIS TLV breakdown\n       bloodqr qris dinamis PAYLOAD --nominal 50000 [--qr|--svg]\n       bloodqr qris validasi PAYLOAD       check structure + CRC16\n       bloodqr qris contoh                 print a synthetic static payload\nQR options:\n  --border N    quiet-zone width in modules (default 2)\n  --invert      swap dark and light (for dark terminals)\n  --mask N      force mask pattern 0..7 (default: lowest penalty)\n  --raw         print the module matrix as 0/1 rows\n  --svg         print an SVG instead of terminal blocks\n  --            treat the rest as literal text\n  --help / --version\nQR: byte mode, error correction level M, versions 1-10 (max 213 bytes).\nText/payload comes from arguments, or stdin when omitted or -.\n"
+    "bloodqr 0.2.1 -- QR and barcode toolkit written in Blood\nusage: bloodqr [OPTIONS] [TEXT...]        QR encode (default)\n       bloodqr code128 [--svg|--raw] TEXT\n       bloodqr ean13 [--svg|--raw] DIGITS  (12 digits: check digit added;\n                                            13 digits: check digit validated)\n       bloodqr decode                      decode a 0/1 QR matrix from stdin\n       bloodqr qris parse PAYLOAD          EMVCo/QRIS TLV breakdown\n       bloodqr qris dinamis PAYLOAD --nominal 50000  [--tip-fixed N|--tip-persen N] [--qr|--svg|--only-svg] [--out FILE]\n       bloodqr qris validasi PAYLOAD       check structure + CRC16\n       bloodqr qris contoh                 print a synthetic static payload\nQR options:\n  --border N    quiet-zone width in modules (default 2)\n  --invert      swap dark and light (for dark terminals)\n  --mask N      force mask pattern 0..7 (default: lowest penalty)\n  --raw         print the module matrix as 0/1 rows\n  --svg         print an SVG instead of terminal blocks\n  --            treat the rest as literal text\n  --help / --version\nQR: byte mode, error correction level M, versions 1-10 (max 213 bytes).\nText/payload comes from arguments, or stdin when omitted or -.\n"
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() > 0u64 {
@@ -653,7 +653,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.
                 std.sys.Stdio.write_out(usage())?
                 return
             } else if a == "--version" {
-                std.sys.Stdio.write_out("bloodqr 0.2.0 (Blood 0.0.28)\n")?
+                std.sys.Stdio.write_out("bloodqr 0.2.1 (Blood 0.0.28)\n")?
                 return
             } else if a == "--invert" {
                 invert = true

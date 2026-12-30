@@ -88,9 +88,9 @@ pub fn cli_decode(args: Vec<str>)
 }
 
 pub fn cli_qris(args: Vec<str>)
-    needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if args.len() < 2u64 {
-        std.sys.Stdio.eprintln("usage: bloodqr qris parse|dinamis|validasi|contoh [PAYLOAD] [--nominal N] [--qr|--svg]")
+        std.sys.Stdio.eprintln("usage: bloodqr qris parse|dinamis|validasi|contoh [PAYLOAD] [--nominal N] [--tip-fixed N|--tip-persen N] [--qr|--svg|--only-svg] [--out FILE]")
         std.os.exit(2u8)
     }
     let action = args[1].clone()
@@ -107,6 +107,10 @@ pub fn cli_qris(args: Vec<str>)
     let nominal = ""
     let show_qr = false
     let svg = false
+    let only_svg = false
+    let out_path = ""
+    let tip_kind = ""
+    let tip_value = ""
     let ai: u64 = 2u64
     while ai < args.len() {
         let a = args[ai].clone()
@@ -118,10 +122,28 @@ pub fn cli_qris(args: Vec<str>)
             }
             nominal = args[ai].clone()
             ai += 1u64
+        } else if a == "--tip-fixed" || a == "--tip-persen" || a == "--tip-percent" {
+            if ai >= args.len() {
+                std.sys.Stdio.eprintln("bloodqr: ${a} needs a value")
+                std.os.exit(2u8)
+            }
+            tip_kind = if a == "--tip-fixed" { "fixed" } else { "percent" }
+            tip_value = args[ai].clone()
+            ai += 1u64
         } else if a == "--qr" {
             show_qr = true
         } else if a == "--svg" {
             svg = true
+        } else if a == "--only-svg" {
+            only_svg = true
+            svg = true
+        } else if a == "--out" {
+            if ai >= args.len() {
+                std.sys.Stdio.eprintln("bloodqr: --out needs a file path")
+                std.os.exit(2u8)
+            }
+            out_path = args[ai].clone()
+            ai += 1u64
         } else if a.starts_with("-") && a.len() > 1u64 && a != "-" {
             std.sys.Stdio.eprintln("bloodqr: unknown flag ${a}")
             std.os.exit(2u8)
@@ -163,7 +185,7 @@ pub fn cli_qris(args: Vec<str>)
     } else {
         // dinamis / dynamic
         if nominal.len() == 0u64 {
-            std.sys.Stdio.eprintln("usage: bloodqr qris dinamis PAYLOAD --nominal 50000 [--qr|--svg]")
+            std.sys.Stdio.eprintln("usage: bloodqr qris dinamis PAYLOAD --nominal 50000 [--tip-fixed N|--tip-persen N] [--qr|--svg|--only-svg] [--out FILE]")
             std.os.exit(2u8)
         }
         let reason = qris_validate(payload)
@@ -171,13 +193,18 @@ pub fn cli_qris(args: Vec<str>)
             std.sys.Stdio.eprintln("bloodqr: input payload invalid: ${reason}")
             std.os.exit(1u8)
         }
-        let made = try qris_dynamic(payload, nominal)
+        let made = try qris_dynamic_tip(payload, nominal, tip_kind, tip_value)
         if made.is_err() {
-            std.sys.Stdio.eprintln("bloodqr: --nominal must be a positive whole number of rupiah (digits only)")
+            std.sys.Stdio.eprintln("bloodqr: --nominal must be a positive whole number of rupiah (digits only); --tip-fixed digits, --tip-persen a percentage")
             std.os.exit(1u8)
         }
         let dynamic = made.ok() ?? ""
-        std.sys.Stdio.write_out("${dynamic}\n")?
+        if !only_svg && !(out_path.len() > 0u64 && !show_qr && !svg) {
+            std.sys.Stdio.write_out("${dynamic}\n")?
+        }
+        if out_path.len() > 0u64 && !show_qr && !svg {
+            std.sys.write_text(out_path, "${dynamic}\n")?
+        }
         if show_qr || svg {
             let bytes: [u8] = dynamic
             let encoded = try encode(bytes)
@@ -186,10 +213,11 @@ pub fn cli_qris(args: Vec<str>)
                 std.os.exit(1u8)
             }
             let qr = encoded.ok() ?? Qr { version: 0u64, size: 0u64, mask: 0u64, modules: [] }
-            if svg {
-                std.sys.Stdio.write_out(qr_svg(qr, 2u64))?
+            let rendered = if svg { qr_svg(qr, 2u64) } else { render(qr, 2u64, false) }
+            if out_path.len() > 0u64 {
+                std.sys.write_text(out_path, rendered)?
             } else {
-                std.sys.Stdio.write_out(render(qr, 2u64, false))?
+                std.sys.Stdio.write_out(rendered)?
             }
         }
     }
