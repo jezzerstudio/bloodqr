@@ -1,0 +1,418 @@
+namespace bloodqr
+
+// EMVCo merchant-presented QR payload parsing, as used by QRIS
+// (Indonesia). A payload is a sequence of TLV fields: 2-digit tag,
+// 2-digit decimal length, value. Tag 63 carries a CRC16-CCITT
+// (poly 0x1021, init 0xFFFF, no reflection, no final xor) over
+// everything before it including the literal "6304".
+//
+// Only synthetic example payloads are used in tests; never put a real
+// merchant's QRIS payload in this repo.
+
+pub struct Tlv {
+    tag: str,
+    value: str,
+}
+
+pub fn crc16_ccitt(data: [u8]) -> u64 {
+    let crc: u64 = 65535u64
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ (data[i].to_u64() << 8u64)
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            if crc & 32768u64 != 0u64 {
+                crc = ((crc << 1u64) ^ 4129u64) & 65535u64
+            } else {
+                crc = (crc << 1u64) & 65535u64
+            }
+            bit += 1u64
+        }
+        i += 1u64
+    }
+    crc
+}
+
+pub fn hex4(value: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let shift: u64 = 12u64
+    while true {
+        out.push(digits[(value >> shift) & 15u64..((value >> shift) & 15u64) + 1u64].clone())
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    out
+}
+
+pub fn two_digits(value: u64) -> str {
+    if value < 10u64 { "0${value}" } else { "${value}" }
+}
+
+// Parse a whole TLV string. Fails (Malformed, at = byte offset) on a
+// non-numeric tag/length, a truncated value, or trailing bytes.
+pub fn tlv_parse(payload: str) -> Vec<Tlv> fails { std.Malformed } {
+    let data: [u8] = payload
+    let out: Vec<Tlv> = []
+    let at: u64 = 0u64
+    while at < data.len() {
+        if at + 4u64 > data.len() { fail std.Malformed { at: at } }
+        let k: u64 = 0u64
+        while k < 4u64 {
+            if !is_digit_byte(data[at + k]) { fail std.Malformed { at: at + k } }
+            k += 1u64
+        }
+        let len = (data[at + 2u64] - 48u8).to_u64() * 10u64 +
+            (data[at + 3u64] - 48u8).to_u64()
+        if at + 4u64 + len > data.len() { fail std.Malformed { at: at } }
+        out.push(Tlv {
+            tag: payload[at..at + 2u64].clone(),
+            value: payload[at + 4u64..at + 4u64 + len].clone(),
+        })
+        at += 4u64 + len
+    }
+    move out
+}
+
+pub fn tlv_get(fields: Vec<Tlv>, tag: str) -> str {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].tag == tag { return fields[i].value.clone() }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn tlv_has(fields: Vec<Tlv>, tag: str) -> bool {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].tag == tag { return true }
+        i += 1u64
+    }
+    false
+}
+
+// Rebuild a payload from fields, dropping any tag 63 and appending a
+// fresh CRC. Field order is preserved as given.
+pub fn qris_rebuild(fields: Vec<Tlv>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].tag != "63" {
+            out.push(fields[i].tag.clone())
+            out.push(two_digits(fields[i].value.len()))
+            out.push(fields[i].value.clone())
+        }
+        i += 1u64
+    }
+    out.push("6304")
+    let bytes: [u8] = out
+    out.push(hex4(crc16_ccitt(bytes)))
+    out
+}
+
+pub fn qris_crc_ok(payload: str) -> bool {
+    if payload.len() < 8u64 { return false }
+    let tail = payload[payload.len() - 8u64..payload.len()].clone()
+    if !tail.starts_with("6304") { return false }
+    let body = payload[0..payload.len() - 4u64].clone()
+    let bytes: [u8] = body
+    hex4(crc16_ccitt(bytes)) == payload[payload.len() - 4u64..payload.len()].clone()
+}
+
+// Returns "" when the payload is a structurally valid QRIS payload,
+// otherwise a short reason. Checks TLV structure, CRC, and the tags
+// QRIS requires; it does not (and cannot) check that the merchant
+// account actually exists.
+pub fn qris_validate(payload: str) -> str {
+    let parsed = try tlv_parse(payload)
+    if parsed.is_err() { return "not valid EMVCo TLV (tag/length/value)" }
+    let fields = parsed.ok() ?? []
+    if fields.len() == 0u64 { return "empty payload" }
+    if fields[fields.len() - 1u64].tag != "63" {
+        return "last tag is not 63 (CRC)"
+    }
+    if !qris_crc_ok(payload) { return "CRC16 mismatch" }
+    if tlv_get(fields, "00") != "01" {
+        return "tag 00 (payload format) is not 01"
+    }
+    let poi = tlv_get(fields, "01")
+    if poi != "11" && poi != "12" {
+        return "tag 01 (point of initiation) is not 11 (static) or 12 (dynamic)"
+    }
+    let merchant: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let r: Option<u64> = try std.num.parse_u64(fields[i].tag)
+        let n = r ?? 0u64
+        if n >= 26u64 && n <= 51u64 { merchant += 1u64 }
+        i += 1u64
+    }
+    if merchant == 0u64 { return "no merchant account tag (26-51)" }
+    if !tlv_has(fields, "52") { return "missing tag 52 (merchant category code)" }
+    if tlv_get(fields, "53") != "360" {
+        return "tag 53 (currency) is not 360 (IDR)"
+    }
+    if poi == "12" && !tlv_has(fields, "54") {
+        return "dynamic payload (01=12) without tag 54 (amount)"
+    }
+    if tlv_get(fields, "58") != "ID" {
+        return "tag 58 (country) is not ID"
+    }
+    if !tlv_has(fields, "59") { return "missing tag 59 (merchant name)" }
+    if !tlv_has(fields, "60") { return "missing tag 60 (merchant city)" }
+    ""
+}
+
+pub fn qris_tag_name(tag: str) -> str {
+    if tag == "00" { return "payload format indicator" }
+    if tag == "01" { return "point of initiation method" }
+    if tag == "52" { return "merchant category code" }
+    if tag == "53" { return "transaction currency" }
+    if tag == "54" { return "transaction amount" }
+    if tag == "55" { return "tip or convenience indicator" }
+    if tag == "56" { return "value of convenience fee (fixed)" }
+    if tag == "57" { return "value of convenience fee (percentage)" }
+    if tag == "58" { return "country code" }
+    if tag == "59" { return "merchant name" }
+    if tag == "60" { return "merchant city" }
+    if tag == "61" { return "postal code" }
+    if tag == "62" { return "additional data field" }
+    if tag == "63" { return "CRC16-CCITT" }
+    let r: Option<u64> = try std.num.parse_u64(tag)
+    let n = r ?? 0u64
+    if n >= 26u64 && n <= 51u64 { return "merchant account information" }
+    if n >= 2u64 && n <= 25u64 { return "merchant account information (primitive)" }
+    if n >= 64u64 && n <= 79u64 { return "merchant information (language template)" }
+    if n >= 80u64 && n <= 99u64 { return "unreserved template" }
+    "unknown"
+}
+
+pub fn qris_sub_name(parent: str, tag: str) -> str {
+    if parent == "62" {
+        if tag == "01" { return "bill number" }
+        if tag == "02" { return "mobile number" }
+        if tag == "03" { return "store label" }
+        if tag == "04" { return "loyalty number" }
+        if tag == "05" { return "reference label" }
+        if tag == "06" { return "customer label" }
+        if tag == "07" { return "terminal label" }
+        if tag == "08" { return "purpose of transaction" }
+        if tag == "09" { return "additional consumer data request" }
+        return "additional data subfield"
+    }
+    // Merchant account template (tags 26-51), QRIS layout.
+    if tag == "00" { return "globally unique identifier" }
+    if tag == "01" { return "acquirer / payment system id" }
+    if tag == "02" { return "merchant id (MPAN)" }
+    if tag == "03" { return "merchant criteria" }
+    "merchant account subfield"
+}
+
+// Human-readable breakdown of a payload, one field per line, with
+// merchant-account (26-51) and additional-data (62) templates expanded
+// when they parse as nested TLV.
+pub fn qris_report(payload: str) -> str fails { std.Malformed } {
+    let fields = tlv_parse(payload)?
+    let out = ""
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let tag = fields[i].tag.clone()
+        let value = fields[i].value.clone()
+        out.push("${tag} ${qris_tag_name(tag)}: ${value}")
+        if tag == "01" {
+            out.push(if value == "11" { " (static)" } else if value == "12" { " (dynamic)" } else { " (unknown)" })
+        }
+        if tag == "53" && value == "360" { out.push(" (IDR)") }
+        if tag == "63" {
+            out.push(if qris_crc_ok(payload) { " (CRC ok)" } else { " (CRC MISMATCH)" })
+        }
+        out.push("\n")
+        let r: Option<u64> = try std.num.parse_u64(tag)
+        let n = r ?? 0u64
+        if (n >= 26u64 && n <= 51u64) || tag == "62" {
+            let sub = try tlv_parse(value)
+            if sub.is_ok() {
+                let subs = sub.ok() ?? []
+                let j: u64 = 0u64
+                while j < subs.len() {
+                    out.push("  ${subs[j].tag} ${qris_sub_name(tag, subs[j].tag)}: ${subs[j].value}\n")
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+// Convert a (usually static) QRIS payload to a dynamic one carrying
+// `nominal` rupiah: tag 01 becomes 12, tag 54 is inserted/replaced in
+// tag order, and the CRC is recomputed. Nominal must be a positive
+// whole number of rupiah (digits only, no separators).
+pub fn qris_dynamic(payload: str, nominal: str) -> str fails { std.Malformed } {
+    let amount = nominal.trim()
+    let data: [u8] = amount
+    if data.len() == 0u64 || data.len() > 13u64 {
+        fail std.Malformed { at: data.len() }
+    }
+    let i: u64 = 0u64
+    let nonzero = false
+    while i < data.len() {
+        if !is_digit_byte(data[i]) { fail std.Malformed { at: i } }
+        if data[i] != 48u8 { nonzero = true }
+        i += 1u64
+    }
+    if !nonzero { fail std.Malformed { at: 0u64 } }
+    // Strip leading zeros.
+    let start: u64 = 0u64
+    while start + 1u64 < data.len() && data[start] == 48u8 { start += 1u64 }
+    let clean = amount[start..amount.len()].clone()
+
+    let reason = qris_validate(payload)
+    if reason != "" { fail std.Malformed { at: 0u64 } }
+    let fields = tlv_parse(payload)?
+    let out: Vec<Tlv> = []
+    let inserted = false
+    i = 0u64
+    while i < fields.len() {
+        let tag = fields[i].tag.clone()
+        if tag == "63" {
+            i += 1u64
+            continue
+        }
+        if tag == "54" {
+            if !inserted {
+                out.push(Tlv { tag: "54", value: clean.clone() })
+                inserted = true
+            }
+            i += 1u64
+            continue
+        }
+        let r: Option<u64> = try std.num.parse_u64(tag)
+        let n = r ?? 0u64
+        if !inserted && n > 54u64 {
+            out.push(Tlv { tag: "54", value: clean.clone() })
+            inserted = true
+        }
+        if tag == "01" {
+            out.push(Tlv { tag: "01", value: "12" })
+        } else {
+            out.push(Tlv { tag: tag, value: fields[i].value.clone() })
+        }
+        i += 1u64
+    }
+    if !inserted {
+        out.push(Tlv { tag: "54", value: clean.clone() })
+    }
+    qris_rebuild(out)
+}
+
+// Synthetic static QRIS payload for tests and demos. The merchant is
+// fictional ("WARUNG CONTOH"); the account ids are made up and must
+// never be used to take a real payment.
+pub fn qris_sample_static() -> str {
+    let merchant: Vec<Tlv> = []
+    merchant.push(Tlv { tag: "00", value: "ID.CO.QRIS.WWW" })
+    merchant.push(Tlv { tag: "01", value: "936000000000000000" })
+    merchant.push(Tlv { tag: "02", value: "MP0000000000" })
+    merchant.push(Tlv { tag: "03", value: "UMI" })
+    let merchant_value = ""
+    let i: u64 = 0u64
+    while i < merchant.len() {
+        merchant_value.push(merchant[i].tag.clone())
+        merchant_value.push(two_digits(merchant[i].value.len()))
+        merchant_value.push(merchant[i].value.clone())
+        i += 1u64
+    }
+    let fields: Vec<Tlv> = []
+    fields.push(Tlv { tag: "00", value: "01" })
+    fields.push(Tlv { tag: "01", value: "11" })
+    fields.push(Tlv { tag: "26", value: merchant_value })
+    fields.push(Tlv { tag: "52", value: "5411" })
+    fields.push(Tlv { tag: "53", value: "360" })
+    fields.push(Tlv { tag: "58", value: "ID" })
+    fields.push(Tlv { tag: "59", value: "WARUNG CONTOH" })
+    fields.push(Tlv { tag: "60", value: "JAKARTA" })
+    fields.push(Tlv { tag: "61", value: "10110" })
+    fields.push(Tlv { tag: "62", value: "0703A01" })
+    qris_rebuild(fields)
+}
+
+test "crc16-ccitt check value" {
+    // CRC-16/CCITT-FALSE of "123456789" is the catalogue check 0x29B1.
+    let data: [u8] = "123456789"
+    assert crc16_ccitt(data) == 10673u64
+    assert hex4(10673u64) == "29B1"
+    assert hex4(0u64) == "0000"
+}
+
+test "qris sample parses, validates, round-trips" {
+    let sample = qris_sample_static()
+    assert qris_validate(sample) == ""
+    assert qris_crc_ok(sample)
+    let parsed = try tlv_parse(sample)
+    assert parsed.is_ok()
+    let fields = parsed.ok() ?? []
+    assert tlv_get(fields, "01") == "11"
+    assert tlv_get(fields, "53") == "360"
+    assert tlv_get(fields, "59") == "WARUNG CONTOH"
+    // parse -> rebuild is the identity on a canonical payload.
+    assert qris_rebuild(fields) == sample
+    // Tampering with the amount-bearing area breaks the CRC.
+    let tampered = sample.replace("WARUNG", "WARUNH")
+    assert !qris_crc_ok(tampered)
+    assert qris_validate(tampered) != ""
+}
+
+test "qris static to dynamic inserts amount and fixes crc" {
+    let sample = qris_sample_static()
+    let r = try qris_dynamic(sample, "50000")
+    assert r.is_ok()
+    let dynamic = r.ok() ?? ""
+    assert qris_validate(dynamic) == ""
+    assert qris_crc_ok(dynamic)
+    let parsed = try tlv_parse(dynamic)
+    let fields = parsed.ok() ?? []
+    assert tlv_get(fields, "01") == "12"
+    assert tlv_get(fields, "54") == "50000"
+    assert tlv_get(fields, "59") == "WARUNG CONTOH"
+    assert qris_rebuild(fields) == dynamic
+    // Tag 54 sits in tag order: after 53, before 58.
+    let at53 = (try dynamic.find("5303360")).ok() ?? 9999u64
+    let at54 = (try dynamic.find("540550000")).ok() ?? 9999u64
+    let at58 = (try dynamic.find("5802ID")).ok() ?? 9999u64
+    assert at53 < at54 && at54 < at58
+    // Re-running on a dynamic payload replaces the amount.
+    let r2 = try qris_dynamic(dynamic, "7500")
+    let dynamic2 = r2.ok() ?? ""
+    assert qris_validate(dynamic2) == ""
+    let parsed2 = try tlv_parse(dynamic2)
+    assert tlv_get(parsed2.ok() ?? [], "54") == "7500"
+    // Bad nominals are rejected.
+    assert (try qris_dynamic(sample, "0")).is_err()
+    assert (try qris_dynamic(sample, "50.000")).is_err()
+    assert (try qris_dynamic(sample, "abc")).is_err()
+    assert (try qris_dynamic("not a payload", "50000")).is_err()
+}
+
+test "qris dynamic property over seeds" (seed: u64) {
+    // Deterministic pseudo-random nominals from the seed; every
+    // generated payload must validate, carry the amount, and
+    // round-trip parse -> rebuild unchanged.
+    let state = (seed + 1u64) * 1103515245u64 % 2147483648u64
+    let round: u64 = 0u64
+    while round < 25u64 {
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        let nominal = state % 999999999u64 + 1u64
+        let r = try qris_dynamic(qris_sample_static(), "${nominal}")
+        assert r.is_ok()
+        let dynamic = r.ok() ?? ""
+        assert qris_validate(dynamic) == ""
+        let parsed = try tlv_parse(dynamic)
+        let fields = parsed.ok() ?? []
+        assert tlv_get(fields, "54") == "${nominal}"
+        assert qris_rebuild(fields) == dynamic
+        round += 1u64
+    }
+}

@@ -610,13 +610,31 @@ pub fn render_raw(qr: Qr) -> str {
 }
 
 pub fn usage() -> str {
-    "bloodqr 0.1.0 -- QR code generator written in Blood\nusage: bloodqr [OPTIONS] [TEXT...]\n  --border N    quiet-zone width in modules (default 2)\n  --invert      swap dark and light (for dark terminals)\n  --mask N      force mask pattern 0..7 (default: lowest penalty)\n  --raw         print the module matrix as 0/1 rows (debug)\n  --help / --version\nByte mode, error correction level M, versions 1-10 (max 213 bytes).\nText comes from arguments, or stdin when omitted or -.\n"
+    "bloodqr 0.2.0 -- QR and barcode toolkit written in Blood\nusage: bloodqr [OPTIONS] [TEXT...]        QR encode (default)\n       bloodqr code128 [--svg|--raw] TEXT\n       bloodqr ean13 [--svg|--raw] DIGITS  (12 digits: check digit added;\n                                            13 digits: check digit validated)\n       bloodqr decode                      decode a 0/1 QR matrix from stdin\n       bloodqr qris parse PAYLOAD          EMVCo/QRIS TLV breakdown\n       bloodqr qris dinamis PAYLOAD --nominal 50000 [--qr|--svg]\n       bloodqr qris validasi PAYLOAD       check structure + CRC16\n       bloodqr qris contoh                 print a synthetic static payload\nQR options:\n  --border N    quiet-zone width in modules (default 2)\n  --invert      swap dark and light (for dark terminals)\n  --mask N      force mask pattern 0..7 (default: lowest penalty)\n  --raw         print the module matrix as 0/1 rows\n  --svg         print an SVG instead of terminal blocks\n  --            treat the rest as literal text\n  --help / --version\nQR: byte mode, error correction level M, versions 1-10 (max 213 bytes).\nText/payload comes from arguments, or stdin when omitted or -.\n"
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() > 0u64 {
+            let first = args[0].clone()
+            if first == "code128" {
+                cli_barcode(args, false)?
+                return
+            } else if first == "ean13" || first == "ean-13" {
+                cli_barcode(args, true)?
+                return
+            } else if first == "qris" {
+                cli_qris(args)?
+                return
+            } else if first == "decode" {
+                cli_decode(args)?
+                return
+            }
+        }
         let border: u64 = 2u64
+        let svg = false
+        let literal = false
         let invert = false
         let raw = false
         let forced_mask: i64 = -1i64
@@ -625,13 +643,17 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.
         while ai < args.len() {
             let a = args[ai].clone()
             ai += 1u64
-            if parts.len() > 0u64 {
+            if parts.len() > 0u64 || literal {
                 parts.push(a)
+            } else if a == "--" {
+                literal = true
+            } else if a == "--svg" {
+                svg = true
             } else if a == "--help" || a == "-h" {
                 std.sys.Stdio.write_out(usage())?
                 return
             } else if a == "--version" {
-                std.sys.Stdio.write_out("bloodqr 0.1.0 (Blood 0.0.28)\n")?
+                std.sys.Stdio.write_out("bloodqr 0.2.0 (Blood 0.0.28)\n")?
                 return
             } else if a == "--invert" {
                 invert = true
@@ -691,7 +713,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.
             std.os.exit(1u8)
         }
         let qr = encoded.ok() ?? Qr { version: 0u64, size: 0u64, mask: 0u64, modules: [] }
-        if raw {
+        if svg {
+            std.sys.Stdio.write_out(qr_svg(qr, border))?
+        } else if raw {
             std.sys.Stdio.write_out(render_raw(qr))?
         } else {
             std.sys.Stdio.write_out(render(qr, border, invert))?

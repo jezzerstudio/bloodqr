@@ -1,0 +1,293 @@
+namespace bloodqr
+
+// 1D barcode encoders: Code 128 (subsets B and C) and EAN-13.
+// Modules are 1 = dark bar, 0 = light space, without quiet zones;
+// renderers add the quiet zone.
+
+pub struct Barcode {
+    modules: Vec<u8>,
+    label: str,
+    checksum: u64,
+}
+
+// Code 128 bar/space widths for symbol values 0..105, six digits each,
+// alternating bar/space starting with a bar; every symbol is 11 modules.
+// Values 103/104/105 are Start A/B/C. Stop (106) is 2331112 (13 modules).
+pub fn code128_widths() -> str {
+    "212222222122222221121223121322131222122213122312132212221213221312231212112232122132122231113222123122123221223211221132221231213212223112312131311222321122321221312212322112322211212123212321232121111323131123131321112313132113132311211313231113231311112133112331132131113123113321133121313121211331231131213113213311213131311123311321331121312113312311332111314111221411431111111224111422121124121421141122141221112214112412122114122411142112142211241211221114413111241112134111111242121142121241114212124112124211411212421112421211212141214121412121111143111341131141114113114311411113411311113141114131311141411131211412211214211232"
+}
+
+pub fn is_digit_byte(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+pub fn digit_run(data: [u8], at: u64) -> u64 {
+    let n: u64 = 0u64
+    while at + n < data.len() && is_digit_byte(data[at + n]) { n += 1u64 }
+    n
+}
+
+// Symbol values for `text`: start code, data/switch codes, and the
+// mod-103 checksum symbol last (stop symbol not included). Printable
+// ASCII (32..126) via subset B; digit runs of 4+ switch to subset C
+// and pack two digits per symbol.
+pub fn code128_codes(text: str) -> Vec<u64> fails { std.Malformed } {
+    let data: [u8] = text
+    if data.len() == 0u64 { fail std.Malformed { at: 0u64 } }
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] < 32u8 || data[i] > 126u8 { fail std.Malformed { at: i } }
+        i += 1u64
+    }
+    let codes: Vec<u64> = []
+    let lead = digit_run(data, 0u64)
+    let in_c = lead >= 4u64 && lead % 2u64 == 0u64
+    codes.push(if in_c { 105u64 } else { 104u64 })
+    i = 0u64
+    while i < data.len() {
+        if in_c {
+            if digit_run(data, i) >= 2u64 {
+                codes.push((data[i] - 48u8).to_u64() * 10u64 + (data[i + 1u64] - 48u8).to_u64())
+                i += 2u64
+            } else {
+                codes.push(100u64) // switch to subset B
+                in_c = false
+            }
+        } else {
+            let run = digit_run(data, i)
+            if run >= 4u64 {
+                if run % 2u64 == 1u64 {
+                    codes.push((data[i] - 32u8).to_u64())
+                    i += 1u64
+                }
+                codes.push(99u64) // switch to subset C
+                in_c = true
+            } else {
+                codes.push((data[i] - 32u8).to_u64())
+                i += 1u64
+            }
+        }
+    }
+    let sum = codes[0]
+    let j: u64 = 1u64
+    while j < codes.len() {
+        sum += j * codes[j]
+        j += 1u64
+    }
+    codes.push(sum % 103u64)
+    move codes
+}
+
+pub fn code128_encode(text: str) -> Barcode fails { std.Malformed } {
+    let codes = code128_codes(text)?
+    let widths = code128_widths()
+    let modules: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < codes.len() {
+        let base = codes[i] * 6u64
+        let k: u64 = 0u64
+        while k < 6u64 {
+            let w = (widths.byte(base + k) - 48u8).to_u64()
+            let dark = if k % 2u64 == 0u64 { 1u8 } else { 0u8 }
+            let m: u64 = 0u64
+            while m < w { modules.push(dark); m += 1u64 }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    // Stop symbol 2331112.
+    let stop = "2331112"
+    let k: u64 = 0u64
+    while k < 7u64 {
+        let w = (stop.byte(k) - 48u8).to_u64()
+        let dark = if k % 2u64 == 0u64 { 1u8 } else { 0u8 }
+        let m: u64 = 0u64
+        while m < w { modules.push(dark); m += 1u64 }
+        k += 1u64
+    }
+    Barcode { modules: move modules, label: text.clone(), checksum: codes[codes.len() - 1u64] }
+}
+
+// EAN-13 check digit for the first 12 digits: weights 1,3,1,3,...
+// from the left; check = (10 - sum % 10) % 10.
+pub fn ean13_check_digit(twelve: str) -> u64 fails { std.Malformed } {
+    let data: [u8] = twelve
+    if data.len() != 12u64 { fail std.Malformed { at: data.len() } }
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if !is_digit_byte(data[i]) { fail std.Malformed { at: i } }
+        let d = (data[i] - 48u8).to_u64()
+        sum += if i % 2u64 == 0u64 { d } else { d * 3u64 }
+        i += 1u64
+    }
+    (10u64 - sum % 10u64) % 10u64
+}
+
+pub fn ean13_pattern(kind: u64, digit: u64) -> str {
+    // kind 0 = L, 1 = G, 2 = R. Seven modules per digit.
+    let table = if kind == 0u64 {
+        "0001101001100100100110111101010001101100010101111011101101101110001011"
+    } else if kind == 1u64 {
+        "0100111011001100110110100001001110101110010000101001000100010010010111"
+    } else {
+        "1110010110011011011001000010101110010011101010000100010010010001110100"
+    }
+    table[digit * 7u64..digit * 7u64 + 7u64].clone()
+}
+
+pub fn ean13_parity(first: u64) -> str {
+    // L/G pattern for the six left digits, chosen by the first digit.
+    let table = "LLLLLLLLGLGGLLGGLGLLGGGLLGLLGGLGGLLGLGGGLLLGLGLGLGLGGLLGGLGL"
+    table[first * 6u64..first * 6u64 + 6u64].clone()
+}
+
+// Accepts 12 digits (check digit computed and appended) or 13 digits
+// (check digit validated).
+pub fn ean13_encode(digits: str) -> Barcode fails { std.Malformed } {
+    let data: [u8] = digits
+    if data.len() != 12u64 && data.len() != 13u64 {
+        fail std.Malformed { at: data.len() }
+    }
+    let i: u64 = 0u64
+    while i < data.len() {
+        if !is_digit_byte(data[i]) { fail std.Malformed { at: i } }
+        i += 1u64
+    }
+    let check = ean13_check_digit(digits[0..12u64].clone())?
+    let full = digits.clone()
+    if data.len() == 13u64 {
+        if (data[12] - 48u8).to_u64() != check {
+            fail std.Malformed { at: 12u64 }
+        }
+    } else {
+        full.push("${check}")
+    }
+    let fd: [u8] = full
+    let parity = ean13_parity((fd[0] - 48u8).to_u64())
+    let modules: Vec<u8> = []
+    push_bits_str(mut modules, "101")
+    i = 1u64
+    while i <= 6u64 {
+        let kind = if parity.byte(i - 1u64) == 76u8 { 0u64 } else { 1u64 }
+        push_bits_str(mut modules, ean13_pattern(kind, (fd[i] - 48u8).to_u64()))
+        i += 1u64
+    }
+    push_bits_str(mut modules, "01010")
+    i = 7u64
+    while i <= 12u64 {
+        push_bits_str(mut modules, ean13_pattern(2u64, (fd[i] - 48u8).to_u64()))
+        i += 1u64
+    }
+    push_bits_str(mut modules, "101")
+    Barcode { modules: move modules, label: full, checksum: check }
+}
+
+pub fn push_bits_str(mut modules: Vec<u8>, bits: str) {
+    let i: u64 = 0u64
+    while i < bits.len() {
+        modules.push(if bits.byte(i) == 49u8 { 1u8 } else { 0u8 })
+        i += 1u64
+    }
+}
+
+pub fn barcode_raw(b: Barcode) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.modules.len() {
+        out.push_byte(if b.modules[i] == 1u8 { 49u8 } else { 48u8 })
+        i += 1u64
+    }
+    out.push_str("\n")
+    let r = try out.to_str()
+    r.ok() ?? ""
+}
+
+// Terminal rendering: 10-module quiet zones, full blocks, label below.
+pub fn barcode_render(b: Barcode, height: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let row: u64 = 0u64
+    while row < height {
+        let q: u64 = 0u64
+        while q < 10u64 { out.push_str(" "); q += 1u64 }
+        let i: u64 = 0u64
+        while i < b.modules.len() {
+            out.push_str(if b.modules[i] == 1u8 { "█" } else { " " })
+            i += 1u64
+        }
+        out.push_str("\n")
+        row += 1u64
+    }
+    let pad = (b.modules.len() + 20u64 - b.label.len()) / 2u64
+    let q: u64 = 0u64
+    while q < pad { out.push_str(" "); q += 1u64 }
+    out.push_str(b.label)
+    out.push_str("\n")
+    let r = try out.to_str()
+    r.ok() ?? ""
+}
+
+pub fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// SVG rendering: 2 units per module, 10-module quiet zones, label below.
+pub fn barcode_svg(b: Barcode) -> str {
+    let scale: u64 = 2u64
+    let width = (b.modules.len() + 20u64) * scale
+    let height: u64 = 72u64
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width}\" height=\"${height}\" viewBox=\"0 0 ${width} ${height}\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n"
+    let i: u64 = 0u64
+    while i < b.modules.len() {
+        if b.modules[i] == 1u8 {
+            let run: u64 = 1u64
+            while i + run < b.modules.len() && b.modules[i + run] == 1u8 { run += 1u64 }
+            let x = (i + 10u64) * scale
+            let w = run * scale
+            out.push("<rect x=\"${x}\" y=\"4\" width=\"${w}\" height=\"52\" fill=\"#000\"/>\n")
+            i += run
+        } else {
+            i += 1u64
+        }
+    }
+    let cx = width / 2u64
+    out.push("<text x=\"${cx}\" y=\"68\" font-family=\"monospace\" font-size=\"12\" text-anchor=\"middle\">${xml_escape(b.label)}</text>\n</svg>\n")
+    out
+}
+
+test "ean13 check digit and validation" {
+    let c = try ean13_check_digit("590123412345")
+    assert (c.ok() ?? 99u64) == 7u64
+    let b = try ean13_encode("590123412345")
+    assert b.is_ok()
+    let bc = b.ok() ?? Barcode { modules: [], label: "", checksum: 0u64 }
+    assert bc.label == "5901234123457"
+    assert bc.modules.len() == 95u64
+    assert bc.modules[0] == 1u8 && bc.modules[94] == 1u8
+    let ok13 = try ean13_encode("5901234123457")
+    assert ok13.is_ok()
+    let bad13 = try ean13_encode("5901234123458")
+    assert bad13.is_err()
+    let short = try ean13_encode("12345")
+    assert short.is_err()
+}
+
+test "code128 checksum mod 103 and subset C packing" {
+    // "123456": Start C (105), 12, 34, 56; checksum
+    // (105 + 1*12 + 2*34 + 3*56) % 103 = 353 % 103 = 44.
+    let r = try code128_codes("123456")
+    assert r.is_ok()
+    let codes = r.ok() ?? []
+    assert codes.len() == 5u64
+    assert codes[0] == 105u64 && codes[1] == 12u64 && codes[4] == 44u64
+    let b = try code128_encode("123456")
+    let bc = b.ok() ?? Barcode { modules: [], label: "", checksum: 0u64 }
+    assert bc.checksum == 44u64
+    assert bc.modules.len() == 5u64 * 11u64 + 13u64
+    // Mixed text switches B -> C for a long digit run and back.
+    let m = try code128_codes("AB123456CD")
+    let mc = m.ok() ?? []
+    assert mc[0] == 104u64
+    assert mc.contains(99u64) && mc.contains(100u64)
+    // Non-ASCII is rejected, not silently mangled.
+    let bad = try code128_encode("héllo")
+    assert bad.is_err()
+}

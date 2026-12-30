@@ -1,0 +1,226 @@
+namespace bloodqr
+
+// Subcommand handlers: code128, ean13, qris, decode. The default
+// no-subcommand path (QR encode) stays in main.blood.
+
+pub fn read_stdin_text() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let r = try buf.to_str()
+    r.ok() ?? ""
+}
+
+pub fn cli_barcode(args: Vec<str>, is_ean: bool)
+    needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let svg = false
+    let raw = false
+    let height: u64 = 8u64
+    let parts: Vec<str> = []
+    let ai: u64 = 1u64
+    while ai < args.len() {
+        let a = args[ai].clone()
+        ai += 1u64
+        if parts.len() > 0u64 {
+            parts.push(a)
+        } else if a == "--svg" {
+            svg = true
+        } else if a == "--raw" {
+            raw = true
+        } else if a == "--height" {
+            if ai >= args.len() {
+                std.sys.Stdio.eprintln("bloodqr: --height needs a value")
+                std.os.exit(2u8)
+            }
+            let r: Option<u64> = try std.num.parse_u64(args[ai])
+            height = r ?? 0u64
+            if height == 0u64 || height > 40u64 {
+                std.sys.Stdio.eprintln("bloodqr: --height must be 1..40")
+                std.os.exit(2u8)
+            }
+            ai += 1u64
+        } else if a.starts_with("-") && a.len() > 1u64 {
+            std.sys.Stdio.eprintln("bloodqr: unknown flag ${a}")
+            std.os.exit(2u8)
+        } else {
+            parts.push(a)
+        }
+    }
+    if parts.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: bloodqr ${if is_ean { "ean13" } else { "code128" }} [--svg|--raw] [--height N] TEXT")
+        std.os.exit(2u8)
+    }
+    let text = std.text.join(parts, " ")
+    let encoded = if is_ean {
+        try ean13_encode(text.replace("-", "").replace(" ", ""))
+    } else {
+        try code128_encode(text)
+    }
+    if encoded.is_err() {
+        if is_ean {
+            std.sys.Stdio.eprintln("bloodqr: ean13 needs 12 digits (check digit added) or 13 digits with a valid check digit")
+        } else {
+            std.sys.Stdio.eprintln("bloodqr: code128 needs printable ASCII text (32..126)")
+        }
+        std.os.exit(1u8)
+    }
+    let b = encoded.ok() ?? Barcode { modules: [], label: "", checksum: 0u64 }
+    if svg {
+        std.sys.Stdio.write_out(barcode_svg(b))?
+    } else if raw {
+        std.sys.Stdio.write_out(barcode_raw(b))?
+    } else {
+        std.sys.Stdio.write_out(barcode_render(b, height))?
+    }
+}
+
+pub fn cli_decode(args: Vec<str>)
+    needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if args.len() > 1u64 {
+        std.sys.Stdio.eprintln("usage: bloodqr --raw TEXT | bloodqr decode   (reads a 0/1 module matrix from stdin)")
+        std.os.exit(2u8)
+    }
+    let input = read_stdin_text()?
+    let decoded = try decode_text(input)
+    if decoded.is_err() {
+        std.sys.Stdio.eprintln("bloodqr: cannot decode matrix (need 0/1 rows, level M, versions 1-10, byte mode, valid ECC)")
+        std.os.exit(1u8)
+    }
+    std.sys.Stdio.write_out("${decoded.ok() ?? ""}\n")?
+}
+
+pub fn cli_qris(args: Vec<str>)
+    needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodqr qris parse|dinamis|validasi|contoh [PAYLOAD] [--nominal N] [--qr|--svg]")
+        std.os.exit(2u8)
+    }
+    let action = args[1].clone()
+    if action == "contoh" || action == "sample" {
+        std.sys.Stdio.write_out("${qris_sample_static()}\n")?
+        return
+    }
+    if action != "parse" && action != "dinamis" && action != "dynamic" &&
+        action != "validasi" && action != "validate" {
+        std.sys.Stdio.eprintln("bloodqr: unknown qris action ${action} (parse|dinamis|validasi|contoh)")
+        std.os.exit(2u8)
+    }
+    let payload = ""
+    let nominal = ""
+    let show_qr = false
+    let svg = false
+    let ai: u64 = 2u64
+    while ai < args.len() {
+        let a = args[ai].clone()
+        ai += 1u64
+        if a == "--nominal" || a == "--amount" {
+            if ai >= args.len() {
+                std.sys.Stdio.eprintln("bloodqr: --nominal needs a value")
+                std.os.exit(2u8)
+            }
+            nominal = args[ai].clone()
+            ai += 1u64
+        } else if a == "--qr" {
+            show_qr = true
+        } else if a == "--svg" {
+            svg = true
+        } else if a.starts_with("-") && a.len() > 1u64 && a != "-" {
+            std.sys.Stdio.eprintln("bloodqr: unknown flag ${a}")
+            std.os.exit(2u8)
+        } else if payload.len() == 0u64 {
+            payload = a
+        } else {
+            std.sys.Stdio.eprintln("bloodqr: unexpected extra argument ${a}")
+            std.os.exit(2u8)
+        }
+    }
+    if payload.len() == 0u64 || payload == "-" {
+        payload = read_stdin_text()?.trim()
+    }
+    if payload.len() == 0u64 {
+        std.sys.Stdio.eprintln("bloodqr: qris ${action} needs a payload argument or stdin")
+        std.os.exit(2u8)
+    }
+    if action == "parse" {
+        let report = try qris_report(payload)
+        if report.is_err() {
+            std.sys.Stdio.eprintln("bloodqr: payload is not valid EMVCo TLV")
+            std.os.exit(1u8)
+        }
+        std.sys.Stdio.write_out(report.ok() ?? "")?
+        let reason = qris_validate(payload)
+        if reason == "" {
+            std.sys.Stdio.write_out("valid: yes\n")?
+        } else {
+            std.sys.Stdio.write_out("valid: no (${reason})\n")?
+        }
+    } else if action == "validasi" || action == "validate" {
+        let reason = qris_validate(payload)
+        if reason == "" {
+            std.sys.Stdio.write_out("valid\n")?
+        } else {
+            std.sys.Stdio.write_out("invalid: ${reason}\n")?
+            std.os.exit(1u8)
+        }
+    } else {
+        // dinamis / dynamic
+        if nominal.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: bloodqr qris dinamis PAYLOAD --nominal 50000 [--qr|--svg]")
+            std.os.exit(2u8)
+        }
+        let reason = qris_validate(payload)
+        if reason != "" {
+            std.sys.Stdio.eprintln("bloodqr: input payload invalid: ${reason}")
+            std.os.exit(1u8)
+        }
+        let made = try qris_dynamic(payload, nominal)
+        if made.is_err() {
+            std.sys.Stdio.eprintln("bloodqr: --nominal must be a positive whole number of rupiah (digits only)")
+            std.os.exit(1u8)
+        }
+        let dynamic = made.ok() ?? ""
+        std.sys.Stdio.write_out("${dynamic}\n")?
+        if show_qr || svg {
+            let bytes: [u8] = dynamic
+            let encoded = try encode(bytes)
+            if encoded.is_err() {
+                std.sys.Stdio.eprintln("bloodqr: dynamic payload too long to render as QR (max 213 bytes)")
+                std.os.exit(1u8)
+            }
+            let qr = encoded.ok() ?? Qr { version: 0u64, size: 0u64, mask: 0u64, modules: [] }
+            if svg {
+                std.sys.Stdio.write_out(qr_svg(qr, 2u64))?
+            } else {
+                std.sys.Stdio.write_out(render(qr, 2u64, false))?
+            }
+        }
+    }
+}
+
+// SVG rendering of a QR matrix, merged horizontal runs.
+pub fn qr_svg(qr: Qr, border: u64) -> str {
+    let scale: u64 = 8u64
+    let total = qr.size + border * 2u64
+    let dim = total * scale
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${dim}\" height=\"${dim}\" viewBox=\"0 0 ${dim} ${dim}\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n"
+    let y: u64 = 0u64
+    while y < qr.size {
+        let x: u64 = 0u64
+        while x < qr.size {
+            if qr.modules[y * qr.size + x] == 1u8 {
+                let run: u64 = 1u64
+                while x + run < qr.size && qr.modules[y * qr.size + x + run] == 1u8 {
+                    run += 1u64
+                }
+                let rx = (x + border) * scale
+                let ry = (y + border) * scale
+                let rw = run * scale
+                out.push("<rect x=\"${rx}\" y=\"${ry}\" width=\"${rw}\" height=\"${scale}\" fill=\"#000\"/>\n")
+                x += run
+            } else {
+                x += 1u64
+            }
+        }
+        y += 1u64
+    }
+    out.push("</svg>\n")
+    out
+}
